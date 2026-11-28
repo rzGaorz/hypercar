@@ -140,6 +140,7 @@ jobs:
       # build.gradle.kts 用 rootProject.file(storeFile) 解析，所以 .jks 与
       # keystore.properties 都放仓库根（两者都已 gitignore，不会被提交）
       - name: 写入签名配置
+        id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -147,14 +148,16 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -eu
-          # 四个值缺一不可；缺了直接失败（绝不退回 debug 签名）
           MISSING=""
           for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
             if [ -z "${!v:-}" ]; then MISSING="$MISSING $v"; fi
           done
           if [ -n "$MISSING" ]; then
-            echo "::error::缺少仓库 Secrets:$MISSING。到 ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/secrets/actions 添加（KEYSTORE_BASE64 生成：PowerShell [Convert]::ToBase64String([IO.File]::ReadAllBytes('keystore.jks'))）。本流水线只出正式签名包，不会退回 debug 签名。"
-            exit 1
+            # 缺 Secrets 时退到 debug 签名，只产出**测试包**：产物名带 DEBUG-UNSIGNED，
+            # 且绝不会发布 Release。正式分发前必须补齐 Secrets 重新出包。
+            echo "::warning::缺少仓库 Secrets:$MISSING —— 本次只出 debug 测试包，不发布 Release"
+            echo "signed=debug" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           # 允许粘贴多行 base64（Windows 复制常见），解码前先去掉换行
           printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > release.jks
@@ -164,6 +167,7 @@ jobs:
             echo "keyAlias=$KEY_ALIAS"
             echo "keyPassword=$KEY_PASSWORD"
           } > keystore.properties
+          echo "signed=release" >> "$GITHUB_OUTPUT"
           echo "签名材料已就绪（release.jks + keystore.properties）"
 
       - name: 计算版本号
@@ -200,16 +204,24 @@ jobs:
       # Windows 上生成的 gradlew 在 git 里可能没有执行位（core.fileMode=false），
       # checkout 到 Linux runner 后补一次 chmod
       - name: 构建 Release APK
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           set -eu
           chmod +x gradlew
-          ./gradlew :app:assembleRelease -Phypercar.officialBuild=true --stacktrace
+          if [ "$SIGNED" = "release" ]; then
+            ./gradlew :app:assembleRelease -Phypercar.officialBuild=true --stacktrace
+          else
+            # 无正式签名材料：不设 officialBuild，否则 build.gradle.kts 会按设计直接失败
+            ./gradlew :app:assembleRelease --stacktrace
+          fi
 
       - name: 校验签名并打包
         id: package
         env:
           VERSION: ${{ steps.version.outputs.name }}
           EXPECTED_CERT: ${{ secrets.EXPECTED_CERT_SHA256 }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           set -eu
           APK=app/build/outputs/apk/release/app-release.apk
@@ -220,15 +232,19 @@ jobs:
           test -n "$APKSIGNER" || { echo "::error::找不到 apksigner"; exit 1; }
           "$APKSIGNER" verify --print-certs "$APK" | tee certs.txt
 
-          # 配了 keystore 却仍是 debug 证书 = keystore.properties 没被读到，绝不能放出去
+          # 配了 keystore 却仍是 debug 证书 = keystore.properties 没被读到，绝不能放出去；
+          # 只有在明确没有签名材料时才接受 debug 产物，并标成测试包。
           if grep -q "CN=Android Debug" certs.txt; then
-            echo "::error::产物是 debug 签名——正式签名配置没有生效（检查 keystore.properties 与 storeFile 路径）"
-            exit 1
+            if [ "$SIGNED" = "release" ]; then
+              echo "::error::产物是 debug 签名——正式签名配置没有生效（检查 keystore.properties 与 storeFile 路径）"
+              exit 1
+            fi
+            echo "::warning::本次为 debug 签名的测试包，仅用于验证功能，不可用于分发"
           fi
           CERT=$(grep "certificate SHA-256 digest" certs.txt | head -n1 | sed 's/.*digest: //')
           test -n "$CERT" || { echo "::error::读不到签名证书指纹"; exit 1; }
 
-          if [ -n "${EXPECTED_CERT:-}" ]; then
+          if [ -n "${EXPECTED_CERT:-}" ] && [ "$SIGNED" = "release" ]; then
             EXPECTED=$(printf '%s' "$EXPECTED_CERT" | tr -d ': ' | tr 'A-F' 'a-f')
             ACTUAL=$(printf '%s' "$CERT" | tr -d ': ' | tr 'A-F' 'a-f')
             if [ "$EXPECTED" != "$ACTUAL" ]; then
@@ -245,7 +261,12 @@ jobs:
             echo "APK 内 libhypercar_core.so 已确认"
           fi
 
-          NAME="HyperCar-${VERSION}-release.apk"
+          # debug 回退时把“测试包”写进文件名，避免被误当作正式包分发。
+          if [ "$SIGNED" = "release" ]; then
+            NAME="HyperCar-${VERSION}-release.apk"
+          else
+            NAME="HyperCar-${VERSION}-DEBUG-UNSIGNED-release.apk"
+          fi
           cp "$APK" "$NAME"
           SHA=$(sha256sum "$NAME" | cut -d' ' -f1)
           SIZE=$(du -h "$NAME" | cut -f1)
@@ -303,7 +324,9 @@ jobs:
       # 发布放在单测**之后**：测试红了就不该产出「正式版」Release
       # 手动 workflow_dispatch + publish=true 同样必须通过测试。
       - name: 发布 GitHub Release
-        if: steps.meta.outputs.publish == 'true'
+        # 双闸：既要提交标记 [release]，也必须是正式签名产物。
+        # debug 回退的测试包永远不进 Release（签名不可逆，日后换证书要卸载重装）。
+        if: steps.meta.outputs.publish == 'true' && steps.signing.outputs.signed == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.name }}
