@@ -345,26 +345,47 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                         unlink
                     }.getOrNull()
                 }) return "ERR display owner disconnected"
-            val base = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
             // 隐藏 flag（AOSP DisplayManager.java）：SUPPORTS_TOUCH=1<<6、
-            // TRUSTED=1<<10、OWN_FOCUS=1<<14。OWN_FOCUS 要求 display 同时 TRUSTED。
+            // TRUSTED=1<<10、OWN_DISPLAY_GROUP=1<<11、OWN_FOCUS=1<<14。
+            // OWN_FOCUS 要求 display 同时 TRUSTED；OWN_DISPLAY_GROUP 也要求 TRUSTED。
             val touch = 1 shl 6
             val trusted = 1 shl 10
-            val ownFocus = 1 shl 14
-            // cardeck 2026-10-23 实测：虚拟屏必须进自己的 DisplayGroup，否则物理主屏
-            // 断电/锁屏时整组跟着 OFF（车机侧表现为黑屏/冻结）。OWN_DISPLAY_GROUP 要求
-            // TRUSTED（shell 已具备）；ALWAYS_UNLOCKED 另有权限，部分 ROM 不给，故三级降级。
             val ownGroup = 1 shl 11
+            val ownFocus = 1 shl 14
+            // CAN_SHOW_WITH_INSECURE_KEYGUARD（AOSP DisplayManager.java 的 1<<5）。
+            // KeyguardController.checkKeyguardVisibility() 第一个放行条件就是
+            // displayContent.canShowWithInsecureKeyguard()；没有它，锁屏后 Activity 被判
+            // 「cannot show while keyguard showing」，窗口还在但内容被遮挡 → 编码器采到全黑，
+            // 车机表现为「锁屏几秒后黑屏」。AOSP 只禁止它与 PUBLIC 同用，私有屏正好合规。
+            val canShowWhileLocked = 1 shl 5
+            // **不设 PUBLIC**（2026-11-27，Mate60/HarmonyOS 4.2 实测）：
+            // 锁屏画到车机上的根因是 SystemUI 的 KeyguardDisplayManager。它在
+            // isKeyguardShowable() 里按顺序判两个跳过条件——
+            //   ① (flags & FLAG_PRIVATE) != 0        → 私有屏，不画
+            //   ② displayGroupId != DEFAULT_DISPLAY_GROUP → 独立显示组，不画（仅 Android 12 有）
+            // 华为 ROM 的 com.android.shell 没有 ADD_TRUSTED_DISPLAY（signature，pm grant
+            // 拒授、无 root 可补），所以带 TRUSTED/OWN_DISPLAY_GROUP 的候选必然被
+            // DisplayManagerService 以 SecurityException 拒，一路降级到「公共屏 + 默认组」，
+            // 两条跳过条件都不满足 → 锁屏照画。
+            // 私有屏不需要任何 signature 权限（只是「不设 PUBLIC 位」），是本 ROM 上唯一
+            // 可行的跳过条件。代价：无系统装饰（本来也没开）、removeMode 变为随屏销毁。
+            val base = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            // ALWAYS_UNLOCKED=1<<12 只在 Android 13+ 存在（12/12L 的 DisplayManager 没有
+            // 这个常量），且要求同时 OWN_DISPLAY_GROUP 才会被 VirtualDisplayAdapter 认。
+            // 本 ROM 是 SDK 31，传它无意义；仅在 13+ 且拿到 TRUSTED 时才附带。
             val alwaysUnlocked = 1 shl 12
+            val unlockedCandidate = Build.VERSION.SDK_INT >= 33
             val candidates = intArrayOf(
-                base or flags or touch or ownFocus or trusted or ownGroup or alwaysUnlocked,
-                base or flags or touch or ownFocus or trusted or ownGroup,
-                base or flags or touch or ownFocus or trusted,
-                base or flags or touch or ownFocus,
-                base or flags or touch,
-                base or flags,
+                // 私有屏 + 锁屏可显示（+ 独立组，双保险；组需要 TRUSTED，本 ROM 会落到下一档）
+                base or flags or touch or ownFocus or trusted or ownGroup or canShowWhileLocked or
+                    (if (unlockedCandidate) alwaysUnlocked else 0),
+                base or flags or touch or ownFocus or trusted or ownGroup or canShowWhileLocked,
+                base or flags or touch or ownFocus or trusted or canShowWhileLocked,
+                // 本 ROM 实际走这条：私有屏 + 锁屏可显示，不需要任何 signature 权限
+                base or flags or touch or ownFocus or canShowWhileLocked,
+                base or flags or touch or canShowWhileLocked,
+                base or flags or canShowWhileLocked,
             )
 
             var lastError: Throwable? = null
@@ -390,7 +411,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             // Trusted secondary displays still default to FALLBACK_DISPLAY on some ROMs.
                             // Set this before launching any activity so search keyboards join the encoded display.
                             val ime = ShellDisplayIme.configure(vd.display.displayId, candidate and trusted != 0)
-                            val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} package=$pkg ime=$ime"
+                            // Log which protection actually took effect: a silent fall-down to a
+                            // public display in the default group is what puts the lock screen on
+                            // the car screen, so the effective private/group state must be visible.
+                            val effective = displayProtection(vd.display)
+                            val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} " +
+                                "$effective package=$pkg ime=$ime"
                             Log.i(TAG, "createDisplay $msg")
                             SpikeReport.add("SHELL", "createDisplay $msg")
                             return msg
@@ -407,6 +433,25 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             return "ERR 全部失败（$lastLabel）: ${lastError?.javaClass?.name}: ${lastError?.message}\n$stack"
         }
     }
+
+    /**
+     * Read back what actually took effect on the new display: FLAG_PRIVATE and the display group
+     * decide whether SystemUI draws the keyguard there (KeyguardDisplayManager.isKeyguardShowable),
+     * and 1<<5 decides whether the app windows survive the keyguard. DisplayInfo is @hide, so the
+     * fields are read reflectively; failures are reported rather than hidden.
+     */
+    private fun displayProtection(display: android.view.Display): String = runCatching {
+        val infoClass = Class.forName("android.view.DisplayInfo")
+        val info = infoClass.getDeclaredConstructor().newInstance()
+        display.javaClass.getMethod("getDisplayInfo", infoClass).invoke(display, info)
+        val flags = infoClass.getField("flags").getInt(info)
+        // Display.FLAG_PRIVATE is public API; DEFAULT_DISPLAY_GROUP is 0.
+        val isPrivate = (flags and android.view.Display.FLAG_PRIVATE) != 0
+        // FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1<<5，@hide 没有公开常量名。
+        val whileLocked = (flags and (1 shl 5)) != 0
+        val group = infoClass.getField("displayGroupId").getInt(info)
+        "private=$isPrivate locked=$whileLocked group=$group"
+    }.getOrElse { "private=unknown group=unknown(${it.javaClass.simpleName})" }
 
     override fun releaseDisplay(): String = synchronized(lock) {
         val had = displays.size
@@ -440,7 +485,11 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         displays.remove(displayId)
         displaySizes.remove(displayId)
         if (display === vd) display = displays.values.lastOrNull()
-        if (displays.isEmpty()) flagsUsed = 0
+        if (displays.isEmpty()) {
+            flagsUsed = 0
+            // 最后一块投屏屏释放：把面板电源还回去，别让手机留在黑屏状态。
+            if (physicalScreenOff) runCatching { setPhysicalScreenPower(true) }
+        }
         "OK released=${vd != null} remaining=${displays.size}"
     }
 

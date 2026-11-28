@@ -325,6 +325,16 @@ object CarUiCaster {
 
         running = true
         if (!keepAudio) CarAudioCapture.start(context)
+        // 可选：切断手机面板电源而不是按电源键。按电源键会让框架进入 Asleep，
+        // 焦点被收回、第三方 Activity（高德/音乐）变 NOT_FOCUSABLE，注入触摸被丢弃，
+        // 车机侧表现为地图变黑且点不动。面板断电保持 Awake，投屏内容不受影响。
+        if (CarUiSettings.screenOffOnProjection) {
+            runCatching {
+                val off = SpikeShell.setPhysicalScreenPower(false)
+                phonePanelOff = off
+                HyperCarRepo.log("CARUI: 面板断电（保持 Awake）=$off")
+            }.onFailure { HyperCarRepo.log("CARUI: 面板断电失败 ${it.message}") }
+        }
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
             kotlinx.coroutines.delay(900)
@@ -335,6 +345,30 @@ object CarUiCaster {
         val msg = "启动 ok display=$id | ${width}x${height} | $encoder | bind=$bind | create=$created | launch=$launch"
         HyperCarRepo.log("CARUI: $msg")
         return msg
+    }
+
+    /** 手机面板当前是否处于断电（“熄屏但未休眠”）状态。 */
+    @Volatile
+    var phonePanelOff: Boolean = false
+        private set
+
+    /**
+     * 立刻切换手机面板电源，供车机设置里的“切换亮屏/熄屏”使用。
+     *
+     * 只切面板供电，框架保持 `Awake`，所以车机侧的地图、音乐和触摸都不受影响；
+     * 这正是它与按电源键（会进 `Asleep`、收回焦点、丢掉注入触摸）的本质差别。
+     */
+    fun togglePhonePanel() {
+        if (!running) {
+            HyperCarRepo.log("CARUI: 面板切换忽略（没有投屏会话）")
+            return
+        }
+        val next = !phonePanelOff
+        scope.launch {
+            val ok = runCatching { SpikeShell.setPhysicalScreenPower(!next) }.getOrDefault(false)
+            if (ok) phonePanelOff = next
+            HyperCarRepo.log("CARUI: 面板切换 off=$next ok=$ok")
+        }
     }
 
     fun requestKeyFrame() {

@@ -61,6 +61,16 @@ class CarHomeActivity : ComponentActivity() {
             displayListener = listener
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // **锁屏后车机画面必须继续**（2026-11-27，Mate60/HarmonyOS 4.2 实测）：
+        // 手机锁屏后 ActivityTaskManager 会对本 Activity 打
+        // 「canShowActivityWhileKeyguardShowing false」并遮挡窗口，编码器随即采到全黑，
+        // 车机表现为「锁屏几秒后黑屏」。
+        // KeyguardController.checkKeyguardVisibility() 的放行条件有两条：
+        //   ① canShowWithInsecureKeyguard() && canDismissKeyguard()
+        //      —— 锁屏设了密码时 canDismissKeyguard() 为 false，走不通（本机 secure=true）；
+        //   ② canShowWhileOccluded(showWhenLocked, ...) —— showWhenLocked 独立放行。
+        // 所以只能走 ②。虚拟屏本身仍需私有屏（否则 SystemUI 会往屏上画锁屏 Presentation）。
+        setShowWhenLocked(true)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContent {
             HyperCarTheme {

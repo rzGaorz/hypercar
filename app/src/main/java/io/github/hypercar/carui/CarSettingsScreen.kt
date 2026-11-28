@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
+@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.carui
 
 import androidx.compose.foundation.Image
@@ -132,6 +132,33 @@ fun CarSettingsPage(modifier: Modifier = Modifier, musicListsAllowed: Boolean = 
                 checked = CarUiSettings.autoPlayOnConnect,
                 onCheckedChange = { CarUiSettings.updateAutoPlayOnConnect(it) },
             )
+        }
+
+        Spacer(Modifier.height(14.dp))
+        SettingsGroup("手机屏幕") {
+            SettingSwitch(
+                title = "投屏时熄灭手机面板",
+                subtitle = "只切断屏幕供电、不进入锁屏休眠；地图与音乐保持可用。" +
+                    "按电源键锁屏会让车机上的地图变黑且点不动。",
+                checked = CarUiSettings.screenOffOnProjection,
+                onCheckedChange = { CarUiSettings.updateScreenOffOnProjection(it) },
+            )
+            HorizontalDivider(color = CarMuted.copy(alpha = .18f))
+            // 立刻切换手机面板，不必等下一次投屏。行车中想临时看一眼手机也能点回来。
+            Row(
+                Modifier.fillMaxWidth().clickable { CarUiCaster.togglePhonePanel() }.padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("切换手机亮屏 / 熄屏", color = CarInk, fontSize = 16.sp)
+                    Text(
+                        if (CarUiCaster.phonePanelOff) "当前：手机面板已熄灭（投屏继续）"
+                        else "当前：手机面板亮着",
+                        color = CarMuted, fontSize = 12.sp,
+                    )
+                }
+                Text("切换", color = Color(0xFF22D3EE), fontSize = 13.sp)
+            }
         }
 
         Spacer(Modifier.height(14.dp))
